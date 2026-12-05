@@ -4,6 +4,22 @@
 
 ## 未发布
 
+- **【修复】安卓端 note 发红（未染色）**：安卓强制关闭 RGB 着色器（部分 GPU 输出全黑），音符颜色
+  完全依赖 CPU 烘焙；而 `NOTE_assets` 的箭头帧是**纯红遮罩**（帧中心像素 `(255,0,0)`、整帧均值
+  `(159,17,78)`），设计上靠 RGB 矩阵染成轨道色 —— 一旦烘焙没命中就会回退原始贴图，表现为「整颗
+  箭头纯红」。三处根因与修法（`source/objects/Note.hx`）：
+  - `reloadNote` 烘焙未命中时无兜底 → 新增 `shaderlessTintWanted()` / `getShaderlessTintedAtlas()`：
+    按轨道对该轨道动画真正会播的帧做一次 CPU 矩阵染色（与烘焙同一 `applyRGBToBitmap` 算法），
+    按「皮肤|轨道|颜色」缓存最多 6 份；旋转帧（图集 ANGLE_NEG_90）/非标准帧名直接放弃，不做半吊子染色。
+  - `recycleNote` 的 perfMode 平涂缺 `bakedKind < 0` 守卫 → 平涂是乘法，红遮罩 × 轨道主色只剩红色
+    通道（紫轨 `194,0,0`、蓝/绿轨全黑）。已补回构造函数同款的守卫。
+  - 新增 `tintedFallback`：兜底染色生效时不再叠平涂色，避免二次着色；池化复生换轨时重取本轨道染色副本。
+  - 显式排除：`psych063Mode`（预染色旧素材）、`densePerfMode`（063 贴图）、`disableNoteRGB`、
+    Chips 皮肤、像素舞台；其余路径零行为变化。
+  - 验证：`./compile-mac.sh typecheck` 与 `tools/i18n/check_i18n.py` 双门禁通过；染色算法用独立
+    lime/openfl cpp 程序比对过（源 `FF5B08CF` → 染色后 `FF7D3B84`，与着色器公式逐通道一致）。
+    **未实机验证**：需安卓真机确认；logcat 里 `BAKE FAIL` 可判定烘焙未命中分支。
+
 - **【新功能】多引擎切换（设置 → 引擎切换）**：对齐 NF / NovaFlare 的「引擎选择」——把
   「下次启动进入哪个引擎」做成可持久化的选择。列表 = 本引擎 + `mods/_containers/<名称>/`
   里的每个容器（外部引擎，与容器页同一套目录与 `container.json` 清单）。

@@ -138,8 +138,9 @@ jobs:
           # 不存在时回退到内置平台清单模板。标题取说明的 H1（无说明则用版本号）。
           TITLE="Pre-release v$VERSION"
           if [ -f RELEASE_NOTES.md ]; then
-            cp RELEASE_NOTES.md "$NOTES"
-            H1="$(sed -n 's/^# //p' RELEASE_NOTES.md | head -1)"
+            # 说明里的 {SHA} 占位替换成真实提交，避免发布页出现字面量
+            sed "s/{SHA}/${{ github.sha }}/g" RELEASE_NOTES.md > "$NOTES"
+            H1="$(sed -n 's/^# //p' "$NOTES" | head -1)"
             if [ -n "$H1" ]; then TITLE="$H1"; fi
           else
             {
