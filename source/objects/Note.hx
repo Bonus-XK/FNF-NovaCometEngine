@@ -394,6 +394,7 @@ class Note extends FlxSprite
 		bakeAtlasCache = [];
 		bakedNoteGraphics = [];
 		bakedArrowRenderWidth = [];
+		shaderlessTintCache = [];
 	}
 
 	// 进曲目时调用：只清运行时图集缓存（其 FlxGraphic 由 Paths 追踪，跨曲目可能被内存清理销毁），
@@ -472,6 +473,8 @@ class Note extends FlxSprite
 	public var hitCausesMiss:Bool = false;
 	public var distance:Float = 2000; //plan on doing scroll directions soon -bb
 	public var bakedKind:Int = -1; // 提前渲染：-1 未烘焙 / 0 箭头 / 1 长条体 / 2 长条尾
+	// 无 shader 平台兜底染色已生效（frames 是 CPU 染好的图集副本）：此时不再叠 perfMode 平涂色
+	public var tintedFallback:Bool = false;
 	var bakedKey:String = null; // 烘焙贴图键缓存（构造函数算一次，类型未改色时复用，避免每音符重复拼接字符串）
 	var bakedLoadPath:String = null;
 	var bakedR:FlxColor = 0;
@@ -656,8 +659,9 @@ class Note extends FlxSprite
 			{
 				rgbShader.enabled = false;
 				// Extra Keys：lane ≥ 4 且已烘焙（烘焙色已含 lane 调色板）时不再叠加平涂色，
-				// 否则烘焙色 × 平涂色双重着色（与密集档 063 的既有处理同因）
-				if (bakedKind < 0)
+				// 否则烘焙色 × 平涂色双重着色（与密集档 063 的既有处理同因）。
+				// tintedFallback：兜底染色图集同理（红遮罩 × 平涂色只会剩红色通道）。
+				if (bakedKind < 0 && !tintedFallback)
 				{
 					var laneColors:Array<FlxColor> = ExtraKeys.laneColors(noteData, PlayState.isPixelStage);
 					color = (laneColors != null && laneColors.length > 0) ? laneColors[0] : 0xFFFFFFFF;
@@ -773,6 +777,7 @@ class Note extends FlxSprite
 	public function reloadNote(texture:String = '', postfix:String = '') {
 		if(texture == null) texture = '';
 		if(postfix == null) postfix = '';
+		tintedFallback = false;
 
 		// 实际加载路径（含像素前缀 / ENDS 后缀 / 自定义皮肤后缀），烘焙与正式加载共用同一解析
 		var loadPath:String = getNoteSkinLoadPathCached(texture, postfix, PlayState.isPixelStage, isSustainNote);
@@ -898,6 +903,17 @@ class Note extends FlxSprite
 			}
 			else
 			{
+				// 无 shader 平台（安卓强制关 RGB / 桌面关着色器）：烘焙没命中时按轨道帧染色，
+				// 否则回退成素材原色贴图 = 用户看到的「note 不上色」（白/灰箭头）。
+				if (noteData >= 0 && shaderlessTintWanted(loadPath))
+				{
+					var tintedAtlas:FlxAtlasFrames = getShaderlessTintedAtlas(loadPath, noteData);
+					if (tintedAtlas != null)
+					{
+						atlas = tintedAtlas;
+						tintedFallback = true;
+					}
+				}
 				frames = atlas;
 				loadNoteAnims(loadPath);
 				if(!isSustainNote)
@@ -1394,6 +1410,16 @@ class Note extends FlxSprite
 		var graphic:FlxGraphic = FlxGraphic.fromBitmapData(bmp, false, null, false);
 		graphic.persist = true;
 		graphic.destroyOnNoUse = false;
+		var xml:String = getAtlasXml(loadPath);
+		if (xml == null || xml.length < 1) return null;
+		var atlas:FlxAtlasFrames = FlxAtlasFrames.fromSparrow(graphic, xml);
+		bakeAtlasCache.set(loadPath, atlas);
+		return atlas;
+	}
+
+	/** 图集 XML 文本（mod 用磁盘实际文件名兜底大小写；内置资源走 Paths）。 */
+	static function getAtlasXml(loadPath:String):String
+	{
 		var xml:String = null;
 		#if MODS_ALLOWED
 		// 与 PNG 相同的大小写兜底：mod 图集 XML 也从磁盘实际文件名读取
@@ -1401,10 +1427,92 @@ class Note extends FlxSprite
 		if (modXml != null) xml = File.getContent(modXml);
 		#end
 		if (xml == null) xml = Paths.getTextFromFile('images/' + loadPath + '.xml');
+		return xml;
+	}
+
+	// ===== 无 shader 平台保底上色（安卓 / 桌面关着色器）=====
+	// 这两条线路颜色完全依赖 CPU 烘焙（安卓 RGB 着色器在部分 GPU 上输出全黑，故强制关闭）。
+	// 烘焙没命中时旧代码直接回退素材原色贴图 —— 表现为「note 不上色」（白/灰箭头）。
+	// 这里补一层按帧染色：只染该轨道动画真正会播的同色帧，其余帧原样保留，
+	// 缓存按「皮肤|轨道|颜色」复用；命中后动画/尺寸/判定路径与普通图集完全一致
+	// （bakedKind 仍为 -1，不改变长条补偿与居中逻辑）。
+	static var shaderlessTintCache:Map<String, FlxAtlasFrames> = [];
+	// 上限：每份染色图集是一整张皮肤位图的副本（12 轨编辑器全染 ≈ 上百 MB），
+	// 只保留最近用到的几份；被淘汰的仍被存活音符引用，GC 自然回收（不入 FlxG.bitmap）。
+	static inline var SHADERLESS_TINT_MAX:Int = 6;
+
+	/** 该皮肤在当前设置下是否需要保底染色（只在「着色器不参与渲染」时才需要）。 */
+	static function shaderlessTintWanted(loadPath:String):Bool
+	{
+		if (loadPath == null || loadPath.length < 1 || loadPath.startsWith('pixelUI/')) return false;
+		if (PlayState.isPixelStage || PlayState.densePerfMode) return false; // 像素图集/密集档有各自的预染色方案
+		// 0.6.3 兼容模式：贴图本就是预染色旧素材，再染会变色（性能模式的平涂色不在此列——
+		// 平涂是乘法，染红遮罩只会剩红色通道，必须让兜底染色接管并由 tintedFallback 关掉平涂）
+		if (ClientPrefs.data.psych063Mode) return false;
+		if (PlayState.SONG != null && PlayState.SONG.disableNoteRGB == true) return false; // 谱面显式要求不上色
+		if (loadPath.indexOf('chip') >= 0) return false; // Chips 皮肤自带配色，再染会变色
+		#if mobile
+		return true; // 移动端恒无 RGB 着色器
+		#else
+		return !ClientPrefs.data.shaders; // 桌面只有关了着色器才需要保底
+		#end
+	}
+
+	/** 按轨道颜色染色后的图集副本（按 皮肤|轨道|颜色 缓存，只染一遍）。 */
+	static function getShaderlessTintedAtlas(loadPath:String, lane:Int):FlxAtlasFrames
+	{
+		if (lane < 0) return null;
+		var pal:Array<FlxColor> = ExtraKeys.laneColors(lane, false);
+		if (pal == null || pal.length < 3) return null;
+		var key:String = loadPath + '|' + lane + '|' + pal[0] + ':' + pal[1] + ':' + pal[2];
+		if (shaderlessTintCache.exists(key)) return shaderlessTintCache.get(key);
+
+		var base:FlxAtlasFrames = getBakeAtlas(loadPath);
+		if (base == null || base.parent == null || base.parent.bitmap == null || !base.parent.bitmap.readable) return null;
+		var xml:String = getAtlasXml(loadPath);
 		if (xml == null || xml.length < 1) return null;
-		var atlas:FlxAtlasFrames = FlxAtlasFrames.fromSparrow(graphic, xml);
-		bakeAtlasCache.set(loadPath, atlas);
-		return atlas;
+
+		// 旋转帧（图集 ANGLE_NEG_90）的矩形与显示方向不一致，逐帧染色会错位 —— 这类图集交回原路径
+		for (f in base.frames)
+			if (f.angle != FlxFrameAngle.ANGLE_0) return null;
+
+		var src:BitmapData = base.parent.bitmap;
+		var colName:String = colArray[lane % colArray.length];
+		var tinted:BitmapData = src.clone();
+		var hit:Bool = false;
+		for (f in base.frames)
+		{
+			if (f.name == null) continue;
+			var isMine:Bool = f.name.indexOf(colName) >= 0;
+			// NOTE_assets.xml 的紫色长条尾帧名拼错成 "pruple end hold"
+			if (!isMine && colName == 'purple' && f.name.indexOf('pruple') >= 0) isMine = true;
+			if (!isMine) continue;
+			var frc:FlxRect = f.frame;
+			var fw:Int = Std.int(frc.width);
+			var fh:Int = Std.int(frc.height);
+			if (fw < 1 || fh < 1) continue;
+			var rect:Rectangle = new Rectangle(frc.x, frc.y, fw, fh);
+			var fb:BitmapData = new BitmapData(fw, fh, true, FlxColor.TRANSPARENT);
+			fb.copyPixels(src, rect, new Point(0, 0));
+			applyRGBToBitmap(fb, pal[0], pal[1], pal[2]);
+			tinted.copyPixels(fb, fb.rect, new Point(rect.x, rect.y));
+			fb.dispose();
+			hit = true;
+		}
+		if (!hit)
+		{
+			tinted.dispose();
+			return null; // 帧名对不上（非标准图集）：保持原样，不做半吊子染色
+		}
+
+		var g:FlxGraphic = FlxGraphic.fromBitmapData(tinted, false, null, false);
+		g.persist = true;
+		g.destroyOnNoUse = false;
+		var out:FlxAtlasFrames = FlxAtlasFrames.fromSparrow(g, xml);
+		var cachedKeys:Array<String> = [for (k in shaderlessTintCache.keys()) k];
+		if (cachedKeys.length >= SHADERLESS_TINT_MAX) shaderlessTintCache.remove(cachedKeys[0]);
+		shaderlessTintCache.set(key, out);
+		return out;
 	}
 
 	#if MODS_ALLOWED
@@ -1832,6 +1940,7 @@ class Note extends FlxSprite
 		nextNote = null;
 		parent = null;
 		bakedKind = -1;
+		tintedFallback = false;
 
 		strumTime = target.strumTime + ClientPrefs.data.noteOffset;
 		mustPress = (target.noteData & (1 << 8)) != 0;
@@ -1899,6 +2008,22 @@ class Note extends FlxSprite
 		defaultRGB();
 		tryUseBakedGraphic();
 
+		// 无 shader 平台兜底：烘焙没命中时，模板 `frames` 可能还是上一生命的轨道色图集，
+		// 复生到新轨道必须换成本轨道的染色副本（同名帧索引一致，动画无需重建）。
+		if (bakedKind < 0)
+		{
+			var fbPath:String = bakedLoadPath != null ? bakedLoadPath : getNoteSkinLoadPathCached(texture, '', PlayState.isPixelStage, isSustainNote);
+			if (shaderlessTintWanted(fbPath))
+			{
+				var fbAtlas:FlxAtlasFrames = getShaderlessTintedAtlas(fbPath, noteData);
+				if (fbAtlas != null)
+				{
+					frames = fbAtlas;
+					tintedFallback = true;
+				}
+			}
+		}
+
 		// 【性能模式（Seiun 移植）】构造函数的同款覆盖——对象池复生路径必须同样执行：
 		// 否则上面的按皮肤判定会把 rgbShader 重新启用（shader != null），
 		// Note.draw() 快速合批路径的 shader==null 条件永不成立，perfMode 实际空转。
@@ -1907,8 +2032,15 @@ class Note extends FlxSprite
 		if (ClientPrefs.data.perfMode)
 		{
 			rgbShader.enabled = false;
-			var laneColors:Array<FlxColor> = PlayState.isPixelStage ? ClientPrefs.data.arrowRGBPixel[noteData] : ClientPrefs.data.arrowRGB[noteData];
-			color = (laneColors != null && laneColors.length > 0) ? laneColors[0] : 0xFFFFFFFF;
+			// 与构造函数同款守卫：已烘焙（颜色已在贴图里）时不再叠平涂色。
+			// NOTE_assets 的箭头帧是「纯红遮罩」(255,0,0)，平涂用的是乘法：
+			// 红遮罩 × 轨道主色 → 只剩红色通道（紫轨 194,0,0 / 蓝绿轨直接全黑），
+			// 即用户反馈的「note 发红」。构造函数早就加了这条判断，复生路径漏了。
+			if (bakedKind < 0 && !tintedFallback)
+			{
+				var laneColors:Array<FlxColor> = ExtraKeys.laneColors(noteData, PlayState.isPixelStage);
+				color = (laneColors != null && laneColors.length > 0) ? laneColors[0] : 0xFFFFFFFF;
+			}
 		}
 
 		sustainLength = target.holdLength;
