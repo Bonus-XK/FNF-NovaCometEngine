@@ -141,7 +141,8 @@ jobs:
             # 说明里的 {SHA} 占位替换成真实提交，避免发布页出现字面量
             sed "s/{SHA}/${{ github.sha }}/g" RELEASE_NOTES.md > "$NOTES"
             H1="$(sed -n 's/^# //p' "$NOTES" | head -1)"
-            if [ -n "$H1" ]; then TITLE="$H1"; fi
+            # 标题 = 里程碑 H1 + 本次构建戳：同一里程碑下的多次构建（hotfix）也能区分
+            if [ -n "$H1" ]; then TITLE="$H1 · $VERSION"; fi
           else
             {
               printf 'Meteoric Engine 自动构建预发布版\n\n包含平台：\n'
