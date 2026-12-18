@@ -1433,6 +1433,18 @@ class HostDomain
 		if(ps.modchartSprites.exists(tag)) return ps.modchartSprites.get(tag);
 		if(text && ps.modchartTexts.exists(tag)) return ps.modchartTexts.get(tag);
 		if(ps.variables.exists(tag)) return ps.variables.get(tag);
+		// [Meteoric] Psych 脚本普遍写 game.getLuaObject('boyfriend'/'dad'/'gf'/'healthBar'/
+		// 'scoreTxt'/...).xxx 直接链式调用；这些对象都是 PlayState 的 public 字段，
+		// 但旧实现只查三张 modchart 表 → 返回 null → SScript 对 null 成员访问不抛异常，
+		// 原生 SEGV。这里补一层反射兜底对齐 Psych：只返回 FlxSprite 及其子类
+		// （角色/组/HUD 精灵都是），非显示对象与相机仍返回 null —— 相机的
+		// getLuaObject 走 LuaUtils.getObjectDirectly 反射路径（那里已支持），互不干扰。
+		if (tag != null)
+		{
+			var direct:Dynamic = Reflect.getProperty(ps, tag);
+			if (Std.isOfType(direct, flixel.FlxSprite))
+				return cast direct;
+		}
 		#end
 		// 诊断：HScript 里 `game.getLuaObject(tag).xxx` 拿到 null 后继续调方法会原生 SEGV
 		//（SScript 对 null 成员访问不抛异常 → 无法被 pcall 捕获）。MISS 只报一次，避免每帧刷屏。
